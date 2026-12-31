@@ -25,6 +25,10 @@ var (
 	// 拡張の ioctl (ISDB-C の TSMF の 1 本目以降と J.83B の選局)
 	ptxtSetParams = ioc(iocWrite, 0xe7, 0x02, 24) // struct ptxt_params (24 バイト)
 	ptxtTune      = ioc(iocNone, 0xe7, 0x04, 0)
+
+	// 抜かれたかを確かめるための、ptx_ioctl.h に定義の無い番号。px4_drv は番号を見る前に、抜かれていれば EIO を返す。
+	// つながっていれば ENOSYS が返るだけで、機材には触らない
+	ptxProbe = ioc(iocNone, 0x8d, 0x00, 0)
 )
 
 // 方式の値 (PTX_SET_SYSTEM_MODE)。
