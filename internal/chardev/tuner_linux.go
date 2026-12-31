@@ -23,6 +23,9 @@ import (
 
 const readSize = 188 * 816 // IT930x の転送 1 回ぶん (4.3)
 
+// unplugInterval は、開いているデバイスが抜かれていないかを確かめる間隔。
+const unplugInterval = 2 * time.Second
+
 // Tuner は px4_drv のデバイスファイル 1 つ。最初の選局で開き、手放すまで開いたままにする。
 type Tuner struct {
 	spec  backend.TunerSpec
@@ -39,6 +42,9 @@ type Tuner struct {
 	hasCh     bool
 	rd        *devReader
 	lastRead  atomic.Int64
+
+	probe      func(*os.File) error // 抜かれていれば EIO
+	probeEvery time.Duration
 }
 
 var _ backend.Tuner = (*Tuner)(nil)
@@ -59,7 +65,7 @@ func Open(defs *devices.Defs, sysDir string, spec backend.TunerSpec) (backend.Tu
 	if f.def == nil {
 		return nil, fmt.Errorf("%s に当たる機種が機材の定義にありません", name)
 	}
-	t := &Tuner{spec: spec, path: path, def: f.def}
+	t := &Tuner{spec: spec, path: path, def: f.def, probe: probeDevice, probeEvery: unplugInterval}
 	// 筐体の中の番号は名前の `#<受信機>` から。無ければデバイスファイルの番号
 	t.index = f.num
 	if i := strings.LastIndex(spec.Name, "#"); i >= 0 {
@@ -108,7 +114,46 @@ func (t *Tuner) ensureOpen() error {
 		return fmt.Errorf("%s: %s を開けません (%v)", t.spec.Name, t.path, err)
 	}
 	t.f = f
+	go t.watchUnplug(f)
 	return nil
+}
+
+func probeDevice(f *os.File) error { return ioctl(f, ptxProbe, 0) }
+
+// watchUnplug は f を開いている間、機材が抜かれていないかを確かめ、抜かれていたら閉じる。
+//
+// 選局していない間は ioctl も read() も呼ばないので、ここで見ないと抜かれたことに気づけない。
+// px4_drv は、抜かれたデバイスが全部閉じられるまで USB の切断の処理を終えないので、開いたままだと、
+// ほかの USB の機材の抜き差しまで止まる。デバイスファイルの有無で見ないのは、コンテナの /dev には残ることがあるため。
+func (t *Tuner) watchUnplug(f *os.File) {
+	tick := time.NewTicker(t.probeEvery)
+	defer tick.Stop()
+	for range tick.C {
+		if !t.checkUnplug(f) {
+			return
+		}
+	}
+}
+
+// checkUnplug は f をまだ見張るなら true。抜かれていれば閉じて false を返す。
+func (t *Tuner) checkUnplug(f *os.File) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.f != f { // 閉じたか、開き直した
+		return false
+	}
+	if !errors.Is(t.probe(f), syscall.EIO) {
+		return true
+	}
+	// 読み出しの goroutine は、抜かれた read() が戻ると自分で終わる。残りの TS と失敗を読み手に渡すため、ここでは止めない
+	if t.rd != nil {
+		t.rd.unplugged.Store(true)
+		t.rd = nil
+	}
+	t.streaming, t.hasCh = false, false
+	t.f = nil
+	f.Close()
+	return false
 }
 
 // Tune は 4.4 の手順。
@@ -337,6 +382,8 @@ type devReader struct {
 	err  atomic.Value // error
 	left []byte
 	once sync.Once
+
+	unplugged atomic.Bool // 抜かれたので閉じた。閉じたあとの read() の失敗を、抜かれたこととして返す
 }
 
 func newDevReader(f *os.File, last *atomic.Int64, wrap func(error) error) *devReader {
@@ -358,6 +405,9 @@ func newDevReader(f *os.File, last *atomic.Int64, wrap func(error) error) *devRe
 				select {
 				case <-r.stop:
 				default:
+					if r.unplugged.Load() {
+						err = backend.ErrUnplugged
+					}
 					r.err.Store(wrap(err))
 				}
 				return
